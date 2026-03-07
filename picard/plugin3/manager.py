@@ -295,6 +295,18 @@ class PluginManager(QObject):
     def registry(self):
         return self._registry
 
+    def _with_plugin_repo(self, plugin_path, callback):
+        """Execute callback with git repository context."""
+        backend = git_backend()
+        with backend.create_repository(plugin_path) as repo:
+            return callback(repo)
+
+    def _get_plugin_uuid_and_metadata(self, plugin):
+        """Get plugin UUID and metadata in one call."""
+        uuid = PluginValidation.get_plugin_uuid(plugin)
+        metadata = self._metadata.get_plugin_metadata(uuid)
+        return uuid, metadata
+
     def _cleanup_temp_directories(self):
         """Remove leftover temporary plugin directories from failed installs."""
         if not self._primary_plugin_dir or not self._primary_plugin_dir.exists():
@@ -782,8 +794,7 @@ class PluginManager(QObject):
         self._validate_manifest_or_rollback(plugin, old_commit, was_enabled)
 
         # Update metadata with new ref
-        uuid = PluginValidation.get_plugin_uuid(plugin)
-        metadata = self._metadata.get_plugin_metadata(uuid)
+        uuid, metadata = self._get_plugin_uuid_and_metadata(plugin)
         if metadata:
             # Update existing metadata
             metadata.ref = new_git_ref.shortname
@@ -876,9 +887,11 @@ class PluginManager(QObject):
         """
         log.warning('Rolling back plugin %s to commit %s', plugin.plugin_id, commit_id)
         try:
-            backend = git_backend()
-            with backend.create_repository(plugin.local_path) as repo:
+
+            def rollback_operation(repo):
                 repo.reset_to_commit(commit_id, hard=True)
+
+            self._with_plugin_repo(plugin.local_path, rollback_operation)
             log.debug('Git rollback completed for plugin %s', plugin.plugin_id)
         except Exception as git_error:
             log.error('Git rollback failed for plugin %s: %s', plugin.plugin_id, git_error)
@@ -969,49 +982,24 @@ class PluginManager(QObject):
             # Re-raise the original manifest error
             raise
 
-    def install_plugin(
-        self, url, ref=None, reinstall=False, force_blacklisted=False, discard_changes=False, enable_after_install=False
-    ):
-        """Install a plugin from a git URL or local directory.
+    def _install_from_remote_url(self, url, ref, reinstall, force_blacklisted, discard_changes, enable_after_install):
+        """Install a plugin from a remote git URL.
 
         Args:
-            url: Git repository URL or local directory path
-            ref: Git ref (branch/tag/commit) to checkout (ignored for local paths)
+            url: Git repository URL
+            ref: Git ref to checkout
             reinstall: If True, reinstall even if already exists
-            force_blacklisted: If True, bypass blacklist check (dangerous!)
+            force_blacklisted: If True, bypass blacklist check
             discard_changes: If True, discard uncommitted changes on reinstall
-            enable_after_install: If True, enable the plugin after successful installation
+            enable_after_install: If True, enable the plugin after installation
 
-        Raises:
-            PluginDirtyError: If reinstalling and plugin has uncommitted changes
+        Returns:
+            str: Plugin name
         """
-
-        # Check if url is a local directory
-        local_path = get_local_repository_path(url)
-
-        # Check blacklist before installing
-        if not force_blacklisted:
-            # Create appropriate InstallablePlugin for blacklist checking
-            if local_path:
-                plugin = LocalInstallablePlugin(str(local_path), ref, self._registry)
-            else:
-                plugin = UrlInstallablePlugin(url, ref, self._registry)
-
-            is_blacklisted, blacklist_reason = plugin.is_blacklisted()
-            if is_blacklisted:
-                raise PluginBlacklistedError(url, blacklist_reason)
-
-        # Install from local directory or remote URL
-        if local_path:
-            return self._install_from_local_directory(
-                local_path, reinstall, force_blacklisted, ref, discard_changes, enable_after_install
-            )
-
         # Preserve original ref if reinstalling and no ref specified
         ref = self._preserve_original_ref_if_needed(url, ref, reinstall)
 
         # Handle git URL - use temp dir in plugin directory for atomic rename
-
         url_hash = hash_string(url)
         temp_path = self._primary_plugin_dir / f'.tmp-plugin-{url_hash}'
 
@@ -1134,6 +1122,48 @@ class PluginManager(QObject):
             self._safe_remove_directory(temp_path, "temp directory after installation failure")
             raise
 
+    def install_plugin(
+        self, url, ref=None, reinstall=False, force_blacklisted=False, discard_changes=False, enable_after_install=False
+    ):
+        """Install a plugin from a git URL or local directory.
+
+        Args:
+            url: Git repository URL or local directory path
+            ref: Git ref (branch/tag/commit) to checkout (ignored for local paths)
+            reinstall: If True, reinstall even if already exists
+            force_blacklisted: If True, bypass blacklist check (dangerous!)
+            discard_changes: If True, discard uncommitted changes on reinstall
+            enable_after_install: If True, enable the plugin after successful installation
+
+        Raises:
+            PluginDirtyError: If reinstalling and plugin has uncommitted changes
+        """
+
+        # Check if url is a local directory
+        local_path = get_local_repository_path(url)
+
+        # Check blacklist before installing
+        if not force_blacklisted:
+            # Create appropriate InstallablePlugin for blacklist checking
+            if local_path:
+                plugin = LocalInstallablePlugin(str(local_path), ref, self._registry)
+            else:
+                plugin = UrlInstallablePlugin(url, ref, self._registry)
+
+            is_blacklisted, blacklist_reason = plugin.is_blacklisted()
+            if is_blacklisted:
+                raise PluginBlacklistedError(url, blacklist_reason)
+
+        # Install from local directory or remote URL
+        if local_path:
+            return self._install_from_local_directory(
+                local_path, reinstall, force_blacklisted, ref, discard_changes, enable_after_install
+            )
+
+        return self._install_from_remote_url(
+            url, ref, reinstall, force_blacklisted, discard_changes, enable_after_install
+        )
+
     def _install_from_local_directory(
         self,
         local_path: Path,
@@ -1165,15 +1195,19 @@ class PluginManager(QObject):
         if is_git_repo:
             # Check if source repository has uncommitted changes
             try:
-                backend = git_backend()
-                with backend.create_repository(local_path) as source_repo:
+
+                def check_status(source_repo):
                     if source_repo.get_status():
                         log.warning('Installing from local repository with uncommitted changes: %s', local_path)
 
                     # If no ref specified, use the current branch
                     if not ref and not source_repo.is_head_detached():
-                        ref = source_repo.get_head_shorthand()
-                        log.debug('Using current branch from local repo: %s', ref)
+                        current_ref = source_repo.get_head_shorthand()
+                        log.debug('Using current branch from local repo: %s', current_ref)
+                        return current_ref
+                    return ref
+
+                ref = self._with_plugin_repo(local_path, check_status)
             except Exception:
                 pass  # Ignore errors checking status
 
@@ -1388,8 +1422,7 @@ class PluginManager(QObject):
         """
         self._ensure_plugin_url(plugin, 'update')
 
-        uuid = PluginValidation.get_plugin_uuid(plugin)
-        metadata = self._metadata.get_plugin_metadata(uuid)
+        uuid, metadata = self._get_plugin_uuid_and_metadata(plugin)
 
         # Check for uncommitted changes
         if not discard_changes:
@@ -1442,12 +1475,13 @@ class PluginManager(QObject):
         old_commit, new_commit = source.update(plugin.local_path, single_branch=True)
 
         # Get commit date and resolve annotated tags to actual commit
-        backend = git_backend()
-        with backend.create_repository(plugin.local_path) as repo:
+        def get_commit_info(repo):
             commit = repo.revparse_to_commit(new_commit)
-            new_commit = commit.id  # Use actual commit ID, not tag object ID
-            # Get commit date using backend
+            actual_commit_id = commit.id  # Use actual commit ID, not tag object ID
             commit_date = repo.get_commit_date(commit.id)
+            return actual_commit_id, commit_date
+
+        new_commit, commit_date = self._with_plugin_repo(plugin.local_path, get_commit_info)
 
         # Reload manifest to get new version
         self._validate_manifest_or_rollback(plugin, old_commit, was_enabled)
@@ -1580,16 +1614,221 @@ class PluginManager(QObject):
                 continue
 
             try:
-                backend = git_backend()
-                with backend.create_repository(plugin.local_path) as repo:
+
+                def fetch_refs(repo):
                     # Fetch without updating (suppress progress output)
+                    backend = git_backend()
                     callbacks = backend.create_remote_callbacks()
                     for remote in repo.get_remotes():
                         # Fetch all refs including tags in a single operation
                         repo.fetch_remote_with_tags(remote, None, callbacks._callbacks)
                         log.debug("Fetched refs for plugin %s from remote %s", plugin.plugin_id, remote.name)
+
+                self._with_plugin_repo(plugin.local_path, fetch_refs)
             except Exception as e:
                 log.warning("Failed to fetch refs for plugin %s: %s", plugin.plugin_id, e)
+
+    def _check_single_plugin_update(self, plugin, metadata, skip_fetch):
+        """Check update status for a single plugin.
+
+        Returns:
+            UpdateCheck object if update available, None otherwise
+        """
+        try:
+
+            def analyze_update(repo):
+                current_commit = repo.get_head_target()
+
+                # Fetch without updating (suppress progress output) - unless skipped
+                if not skip_fetch:
+                    backend = git_backend()
+                    callbacks = backend.create_remote_callbacks()
+                    for remote in repo.get_remotes():
+                        # Fetch all refs including tags in a single operation
+                        repo.fetch_remote_with_tags(remote, None, callbacks._callbacks)
+
+                # Get current ref from repository instead of metadata
+                old_ref, is_detached = self._get_current_ref_for_updates(repo, metadata)
+                ref = old_ref
+
+                # Check if currently on a tag (check current commit, not ref)
+                current_is_tag = False
+                current_tag = None
+
+                # Use stored ref_type to determine if plugin was installed from a tag
+                # For existing plugins without ref_type, fall back to checking if ref matches a tag
+                is_tag_installation = False
+                resolved_ref_info = ""
+
+                if metadata.ref_type == 'tag':
+                    is_tag_installation = True
+                    resolved_ref_info = f"tag {metadata.ref}"
+                elif metadata.ref_type == 'branch':
+                    resolved_ref_info = f"branch {metadata.ref}"
+                elif metadata.ref_type is None and metadata.ref:
+                    # Fallback for existing plugins: check what the ref actually resolves to
+                    log.debug(
+                        "Plugin %s: resolving ref %s to determine installation type", plugin.plugin_id, metadata.ref
+                    )
+
+                    # Check if ref matches a tag name
+                    for r in repo.list_references():
+                        if r.ref_type == GitRefType.TAG and (r.shortname == metadata.ref or r.name == metadata.ref):
+                            is_tag_installation = True
+                            resolved_ref_info = f"tag {metadata.ref}"
+                            break
+
+                    if not is_tag_installation:
+                        # Check if current commit matches any tag
+                        for r in repo.list_references():
+                            if r.ref_type == GitRefType.TAG:
+                                try:
+                                    tag_commit = repo.revparse_to_commit(r.name)
+                                    if tag_commit.id == current_commit:
+                                        is_tag_installation = True
+                                        resolved_ref_info = f"commit {metadata.ref} (resolves to tag {r.shortname})"
+                                        break
+                                except Exception:
+                                    continue
+
+                    if not is_tag_installation:
+                        resolved_ref_info = f"commit/branch {metadata.ref}"
+
+                # Check if plugin supports versioning before doing tag-based updates
+                if is_tag_installation and not plugin.has_versioning(self._registry, is_tag_installation):
+                    log.debug(
+                        "Plugin %s: originally installed from %s, but no versioning support - skipping tag-based updates",
+                        plugin.plugin_id,
+                        resolved_ref_info,
+                    )
+                    is_tag_installation = False
+
+                # Check if plugin is pinned to a commit (direct hash or relative reference)
+                is_commit_pin = self._is_commit_pin(metadata)
+                if is_commit_pin:
+                    log.debug(
+                        "Plugin %s: pinned to commit %s - skipping updates",
+                        plugin.plugin_id,
+                        metadata.ref,
+                    )
+                    return None
+
+                if is_tag_installation:
+                    log.debug(
+                        "Plugin %s: originally installed from %s, checking if current commit matches any tag",
+                        plugin.plugin_id,
+                        resolved_ref_info,
+                    )
+                    for r in repo.list_references():
+                        if r.ref_type == GitRefType.TAG:
+                            try:
+                                tag_commit = repo.revparse_to_commit(r.name)
+
+                                if tag_commit.id == current_commit:
+                                    current_is_tag = True
+                                    current_tag = r.shortname
+                                    log.debug(
+                                        "Plugin %s: found matching tag %s for current commit",
+                                        plugin.plugin_id,
+                                        current_tag,
+                                    )
+                                    break
+                            except Exception as e:
+                                log.debug("Failed to check tag %s for commit match: %s", r.name, e)
+                                continue
+                else:
+                    log.debug(
+                        "Plugin %s: originally installed from %s, skipping tag-based updates",
+                        plugin.plugin_id,
+                        resolved_ref_info,
+                    )
+
+                # If on a tag, check for newer version tag
+                new_ref = None
+                if current_is_tag and current_tag:
+                    log.debug("Plugin %s is on tag %s, checking for newer tags", plugin.plugin_id, current_tag)
+                    source = PluginSourceGit(metadata.url, ref)
+                    latest_tag = source._find_latest_tag(repo, current_tag)
+                    if latest_tag and latest_tag != current_tag:
+                        # Found newer tag - log in concise format
+                        log.debug("Plugin %s: update available %s → %s", plugin.plugin_id, current_tag, latest_tag)
+                        ref = latest_tag
+                        new_ref = latest_tag
+                    else:
+                        # Already on latest tag, no update needed
+                        log.debug("Plugin %s: no newer tag found, skipping", plugin.plugin_id)
+                        return None
+
+                # Resolve ref using GitRef lookup first, then fallback
+                # For update checking, prefer remote branches over local ones
+                try:
+                    from picard.git.ref_utils import find_git_ref
+
+                    # For branches, try origin/ version first to get latest from remote
+                    git_ref = find_git_ref(repo, f'origin/{ref}')
+                    if not git_ref:
+                        # Fall back to local ref (for tags or local-only branches)
+                        git_ref = find_git_ref(repo, ref)
+
+                    if git_ref:
+                        obj = repo.revparse_single(git_ref.name)
+                    elif not ref.startswith('origin/') and not ref.startswith('refs/'):
+                        # Fallback: try refs/tags/ first, then origin/ for branches
+                        try:
+                            obj = repo.revparse_single(f'refs/tags/{ref}')
+                        except GitReferenceError:
+                            # Not a tag, try origin/ prefix for branches
+                            try:
+                                obj = repo.revparse_single(f'origin/{ref}')
+                            except GitReferenceError:
+                                # Fall back to original ref (might be commit hash)
+                                obj = repo.revparse_single(ref)
+                    elif ref.startswith('origin/'):
+                        # Handle origin/ refs - these are branches, not tags
+                        obj = repo.revparse_single(ref)
+                    else:
+                        obj = repo.revparse_single(ref)
+
+                    # Peel annotated tags to get the actual commit
+                    commit = repo.peel_to_commit(obj)
+
+                    latest_commit = commit.id
+                    # Get commit date using backend
+                    latest_commit_date = repo.get_commit_date(commit.id)
+                except GitReferenceError:
+                    # Ref not found, skip this plugin
+                    return None
+
+                if current_commit != latest_commit:
+                    # For display: use tag names if available, otherwise commit hashes for detached HEAD
+                    if current_is_tag and current_tag:
+                        display_old_ref = current_tag
+                    elif is_detached:
+                        display_old_ref = short_commit_id(current_commit)
+                    else:
+                        display_old_ref = old_ref
+
+                    display_new_ref = new_ref if new_ref else (short_commit_id(latest_commit) if is_detached else None)
+
+                    return UpdateCheck(
+                        plugin_id=plugin.plugin_id,
+                        old_commit=current_commit,
+                        new_commit=latest_commit,
+                        commit_date=latest_commit_date,
+                        old_ref=display_old_ref,
+                        new_ref=display_new_ref,
+                    )
+
+                return None
+
+            return self._with_plugin_repo(plugin.local_path, analyze_update)
+        except KeyError:
+            # Ref not found, skip this plugin (expected for some cases)
+            return None
+        except Exception as e:
+            # Log unexpected errors but continue with other plugins
+            log.warning("Failed to check updates for plugin %s: %s", plugin.plugin_id, e, exc_info=True)
+            return None
 
     def check_updates(self, skip_fetch=False):
         """Check which plugins have updates available without installing.
@@ -1603,197 +1842,9 @@ class PluginManager(QObject):
             if not self._should_fetch_plugin_refs(plugin, metadata):
                 continue
 
-            try:
-                backend = git_backend()
-                with backend.create_repository(plugin.local_path) as repo:
-                    current_commit = repo.get_head_target()
-
-                    # Fetch without updating (suppress progress output) - unless skipped
-                    if not skip_fetch:
-                        callbacks = backend.create_remote_callbacks()
-                        for remote in repo.get_remotes():
-                            # Fetch all refs including tags in a single operation
-                            repo.fetch_remote_with_tags(remote, None, callbacks._callbacks)
-
-                    # Get current ref from repository instead of metadata
-                    old_ref, is_detached = self._get_current_ref_for_updates(repo, metadata)
-                    ref = old_ref
-
-                    # Check if currently on a tag (check current commit, not ref)
-                    current_is_tag = False
-                    current_tag = None
-
-                    # Use stored ref_type to determine if plugin was installed from a tag
-                    # For existing plugins without ref_type, fall back to checking if ref matches a tag
-                    is_tag_installation = False
-                    resolved_ref_info = ""
-
-                    if metadata.ref_type == 'tag':
-                        is_tag_installation = True
-                        resolved_ref_info = f"tag {metadata.ref}"
-                    elif metadata.ref_type == 'branch':
-                        resolved_ref_info = f"branch {metadata.ref}"
-                    elif metadata.ref_type is None and metadata.ref:
-                        # Fallback for existing plugins: check what the ref actually resolves to
-                        log.debug(
-                            "Plugin %s: resolving ref %s to determine installation type", plugin.plugin_id, metadata.ref
-                        )
-
-                        # Check if ref matches a tag name
-                        for r in repo.list_references():
-                            if r.ref_type == GitRefType.TAG and (r.shortname == metadata.ref or r.name == metadata.ref):
-                                is_tag_installation = True
-                                resolved_ref_info = f"tag {metadata.ref}"
-                                break
-
-                        if not is_tag_installation:
-                            # Check if current commit matches any tag
-                            for r in repo.list_references():
-                                if r.ref_type == GitRefType.TAG:
-                                    try:
-                                        tag_commit = repo.revparse_to_commit(r.name)
-                                        if tag_commit.id == current_commit:
-                                            is_tag_installation = True
-                                            resolved_ref_info = f"commit {metadata.ref} (resolves to tag {r.shortname})"
-                                            break
-                                    except Exception:
-                                        continue
-
-                        if not is_tag_installation:
-                            resolved_ref_info = f"commit/branch {metadata.ref}"
-
-                    # Check if plugin supports versioning before doing tag-based updates
-                    if is_tag_installation and not plugin.has_versioning(self._registry, is_tag_installation):
-                        log.debug(
-                            "Plugin %s: originally installed from %s, but no versioning support - skipping tag-based updates",
-                            plugin.plugin_id,
-                            resolved_ref_info,
-                        )
-                        is_tag_installation = False
-
-                    # Check if plugin is pinned to a commit (direct hash or relative reference)
-                    is_commit_pin = self._is_commit_pin(metadata)
-                    if is_commit_pin:
-                        log.debug(
-                            "Plugin %s: pinned to commit %s - skipping updates",
-                            plugin.plugin_id,
-                            metadata.ref,
-                        )
-                        continue
-
-                    if is_tag_installation:
-                        log.debug(
-                            "Plugin %s: originally installed from %s, checking if current commit matches any tag",
-                            plugin.plugin_id,
-                            resolved_ref_info,
-                        )
-                        for r in repo.list_references():
-                            if r.ref_type == GitRefType.TAG:
-                                try:
-                                    tag_commit = repo.revparse_to_commit(r.name)
-
-                                    if tag_commit.id == current_commit:
-                                        current_is_tag = True
-                                        current_tag = r.shortname
-                                        log.debug(
-                                            "Plugin %s: found matching tag %s for current commit",
-                                            plugin.plugin_id,
-                                            current_tag,
-                                        )
-                                        break
-                                except Exception as e:
-                                    log.debug("Failed to check tag %s for commit match: %s", r.name, e)
-                                    continue
-                    else:
-                        log.debug(
-                            "Plugin %s: originally installed from %s, skipping tag-based updates",
-                            plugin.plugin_id,
-                            resolved_ref_info,
-                        )
-
-                    # If on a tag, check for newer version tag
-                    new_ref = None
-                    if current_is_tag and current_tag:
-                        log.debug("Plugin %s is on tag %s, checking for newer tags", plugin.plugin_id, current_tag)
-                        source = PluginSourceGit(metadata.url, ref)
-                        latest_tag = source._find_latest_tag(repo, current_tag)
-                        if latest_tag and latest_tag != current_tag:
-                            # Found newer tag - log in concise format
-                            log.debug("Plugin %s: update available %s → %s", plugin.plugin_id, current_tag, latest_tag)
-                            ref = latest_tag
-                            new_ref = latest_tag
-                        else:
-                            # Already on latest tag, no update needed
-                            log.debug("Plugin %s: no newer tag found, skipping", plugin.plugin_id)
-                            continue
-
-                    # Resolve ref using GitRef lookup first, then fallback
-                    # For update checking, prefer remote branches over local ones
-                    try:
-                        from picard.git.ref_utils import find_git_ref
-
-                        # For branches, try origin/ version first to get latest from remote
-                        git_ref = find_git_ref(repo, f'origin/{ref}')
-                        if not git_ref:
-                            # Fall back to local ref (for tags or local-only branches)
-                            git_ref = find_git_ref(repo, ref)
-
-                        if git_ref:
-                            obj = repo.revparse_single(git_ref.name)
-                        elif not ref.startswith('origin/') and not ref.startswith('refs/'):
-                            # Fallback: try refs/tags/ first, then origin/ for branches
-                            try:
-                                obj = repo.revparse_single(f'refs/tags/{ref}')
-                            except GitReferenceError:
-                                # Not a tag, try origin/ prefix for branches
-                                try:
-                                    obj = repo.revparse_single(f'origin/{ref}')
-                                except GitReferenceError:
-                                    # Fall back to original ref (might be commit hash)
-                                    obj = repo.revparse_single(ref)
-                        elif ref.startswith('origin/'):
-                            # Handle origin/ refs - these are branches, not tags
-                            obj = repo.revparse_single(ref)
-                        else:
-                            obj = repo.revparse_single(ref)
-
-                        # Peel annotated tags to get the actual commit
-                        commit = repo.peel_to_commit(obj)
-
-                        latest_commit = commit.id
-                        # Get commit date using backend
-                        latest_commit_date = repo.get_commit_date(commit.id)
-                    except GitReferenceError:
-                        # Ref not found, skip this plugin
-                        continue
-
-                if current_commit != latest_commit:
-                    # For display: use tag names if available, otherwise commit hashes for detached HEAD
-                    if current_is_tag and current_tag:
-                        display_old_ref = current_tag
-                    elif is_detached:
-                        display_old_ref = short_commit_id(current_commit)
-                    else:
-                        display_old_ref = old_ref
-
-                    display_new_ref = new_ref if new_ref else (short_commit_id(latest_commit) if is_detached else None)
-
-                    update_check = UpdateCheck(
-                        plugin_id=plugin.plugin_id,
-                        old_commit=current_commit,
-                        new_commit=latest_commit,
-                        commit_date=latest_commit_date,
-                        old_ref=display_old_ref,
-                        new_ref=display_new_ref,
-                    )
-                    updates[plugin.plugin_id] = update_check
-            except KeyError:
-                # Ref not found, skip this plugin (expected for some cases)
-                continue
-            except Exception as e:
-                # Log unexpected errors but continue with other plugins
-                log.warning("Failed to check updates for plugin %s: %s", plugin.plugin_id, e, exc_info=True)
-                continue
+            update_check = self._check_single_plugin_update(plugin, metadata, skip_fetch)
+            if update_check:
+                updates[plugin.plugin_id] = update_check
 
         return updates
 
@@ -1980,7 +2031,7 @@ class PluginManager(QObject):
 
     def enable_plugin(self, plugin: Plugin):
         """Enable a plugin and save to config."""
-        uuid = PluginValidation.get_plugin_uuid(plugin)
+        uuid, metadata = self._get_plugin_uuid_and_metadata(plugin)
         assert plugin.state is not None
         log.debug('Enabling plugin %s (UUID %s, current state: %s)', plugin.plugin_id, uuid, plugin.state.value)
 
@@ -2030,7 +2081,7 @@ class PluginManager(QObject):
 
     def disable_plugin(self, plugin: Plugin):
         """Disable a plugin and save to config."""
-        uuid = PluginValidation.get_plugin_uuid(plugin)
+        uuid, metadata = self._get_plugin_uuid_and_metadata(plugin)
         assert plugin.state is not None
         log.debug('Disabling plugin %s (UUID %s, current state: %s)', plugin.plugin_id, uuid, plugin.state.value)
 
